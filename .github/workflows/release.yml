@@ -1,0 +1,113 @@
+name: Release builds
+
+# Static Linux builds of this branch. Every pull request builds and checks them; a pushed
+# comseg-* tag, or a run started by hand, also publishes them as a release. A release that
+# exists is never replaced: anyone who downloaded one may have pinned its checksum.
+
+on:
+  pull_request:
+  push:
+    tags: ['comseg-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore FFmpeg and argtable2
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: deps
+          key: deps-${{ matrix.arch }}-${{ hashFiles('.github/release/build.sh') }}
+
+      - name: Build and check in Alpine
+        run: docker run --rm -v "$PWD:/w" -w /w alpine:3.22 sh .github/release/build.sh
+
+      - name: Save FFmpeg and argtable2
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps
+          key: deps-${{ matrix.arch }}-${{ hashFiles('.github/release/build.sh') }}
+
+      - name: Runs on the runner's own distribution
+        run: |
+          cat /etc/os-release | head -1
+          (out/comskip 2>&1 || true) | head -1 | grep '^Comskip 0\.'
+
+      - name: Name it
+        run: |
+          sudo chown -R "$(id -u)" out check
+          mkdir dist
+          cp out/comskip dist/comskip-linux-${{ matrix.arch }}
+          (cd dist && sha256sum comskip-linux-${{ matrix.arch }} > comskip-linux-${{ matrix.arch }}.sha256)
+          sed -E 's/^Comskip ([0-9.]+).*/\1/' check/version.txt > dist/version-${{ matrix.arch }}.txt
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comskip-linux-${{ matrix.arch }}
+          path: dist/
+
+  release:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          version=$(cat version-x64.txt)
+          [ "$version" = "$(cat version-arm64.txt)" ]
+          sha=${GITHUB_SHA::7}
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag="comseg-$version-$sha"; fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag exists; it is never replaced."
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          Static Linux builds of Comskip $version from the \`comseg\` branch at [\`$sha\`](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA): upstream Comskip plus the changes below, which are offered upstream.
+
+          | File | For |
+          | --- | --- |
+          | \`comskip-linux-x64\` | x86-64 |
+          | \`comskip-linux-arm64\` | 64-bit ARM |
+
+          Each has a \`.sha256\`. They run on any Linux distribution.
+
+          Changes over upstream ([kontell/Comskip pull requests](https://github.com/kontell/Comskip/pulls)):
+
+          - \`live_master_interval\`: in \`live_tv\` mode, Comskip's full analysis every N seconds of content, written to \`<base>.master.edl\` (#1)
+          - \`restart_logo_search\`: limits the second logo search (#2)
+          - \`live_tv_follow\`: waits at the end of a growing file instead of reopening it (#3)
+          - \`--dump=N\` writes only frame N (#4)
+          - a logo file that cannot be written is still loaded (#5)
+          - \`<base>.master.status\` beside each periodic analysis, and \`output_status\` for the final pass (#6)
+
+          Sources: Comskip (GPL-2.0) at the commit above; FFmpeg 7.1.6 (LGPL-2.1, https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz) and argtable2 13 (LGPL-2.0, https://deb.debian.org/debian/pool/main/a/argtable2/argtable2_13.orig.tar.gz), linked statically. The build is \`.github/release/build.sh\` at that commit.
+          EOF
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Comskip $version ($sha) for Linux" --notes-file notes.md \
+            comskip-linux-x64 comskip-linux-x64.sha256 comskip-linux-arm64 comskip-linux-arm64.sha256

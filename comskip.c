@@ -488,6 +488,11 @@ bool					live_tv = false;
 bool					output_incommercial = false;
 int						incommercial_frames = 1000;
 int						live_tv_retries = 6;
+// output_status: write <base>.status beside the result of the end-of-recording pass.
+// The periodic analyses of live_master_interval always write <base>.master.status.
+int						output_status = 0;
+// Whether the logo in use came from a logo file rather than this run's search.
+bool					logo_from_file = false;
 // Seconds of content between full analyses in live_tv mode (0 = off). Each one writes
 // <base>.master.edl from a forked copy of the process; see StartLiveMasterPass().
 int						live_master_interval = 0;
@@ -942,6 +947,7 @@ double				ValidateBlackFrames(long reason, double ratio, int remove);
 int					DetectCommercials(int, double);
 bool				AnalyseFrames(void);
 bool				BuildMasterCommList(void);
+bool				WriteAnalysisStatus(char *path);
 bool				WriteMasterEdl(char *path);
 #if defined(__linux__)
 void				StartLiveMasterPass(void);
@@ -4716,6 +4722,14 @@ bool BuildMasterCommList(void)
         }
     }
 
+    if (output_status)
+    {
+        char	statusname[MAX_PATH + 32];
+
+        snprintf(statusname, sizeof(statusname), "%s.status", outbasename);
+        WriteAnalysisStatus(statusname);
+    }
+
     if (deleteLogoFile)
     {
         logo_file = myfopen(logofilename, "r");
@@ -4728,6 +4742,66 @@ bool BuildMasterCommList(void)
 
 //	free(frame);
     return (foundCommercials);
+}
+
+// The state of an analysis, written to path as key=value lines, for a caller that needs
+// more than the break list: how far the analysis read, whether it had a logo and where it
+// came from (none, found by this run's search, loaded from a logo file, or found and then
+// disabled for showing on too many or too few frames), the share of frames showing it,
+// the score threshold, and each break with its time span and score (the length-weighted
+// mean of its blocks' scores; above the threshold is commercial).
+bool WriteAnalysisStatus(char *path)
+{
+    FILE*	f;
+    long	prev = -1;
+    int		i;
+    int		b;
+    double	threshold;
+    const char*	logo;
+
+    f = myfopen(path, "wb");
+    if (!f)
+    {
+        Debug(0, "Could not create %s: %s\n", path, strerror(errno));
+        return(false);
+    }
+    if (!logoInfoAvailable)
+        logo = "none";
+    else if (!(commDetectMethod & LOGO))
+        logo = "disabled";
+    else
+        logo = logo_from_file ? "loaded" : "found";
+    // The threshold OutputBlocks() used, worked out the same way.
+    threshold = global_threshold >= 0.0 ? global_threshold : FindScoreThreshold(score_percentile);
+    threshold = ceil(threshold * 100) / 100.0;
+    fprintf(f, "frames=%ld\n", frame_count);
+    fprintf(f, "seconds=%.2f\n", get_frame_pts(frame_count > 0 ? frame_count - 1 : 0));
+    fprintf(f, "logo=%s\n", logo);
+    fprintf(f, "logo_fraction=%.4f\n", logoPercentage);
+    fprintf(f, "threshold=%.3f\n", threshold);
+    for (i = 0; i <= commercial_count; i++)
+    {
+        long	start = commercial[i].start_frame;
+        long	end = commercial[i].end_frame;
+        double	weighted = 0;
+        double	length = 0;
+
+        if (prev < start && end - start > 2)	// the breaks the EDL lists, timed as it times them
+        {
+            long	s_start = max((start < 5 ? 0 : start) - edl_offset, 0);
+            long	s_end = max(end - edl_offset, 0);
+            double	shift = (demux_pid && enable_mencoder_pts) ? F2T(1) : 0;
+
+            for (b = commercial[i].start_block; b <= commercial[i].end_block; b++)
+            {
+                weighted += cblock[b].score * cblock[b].length;
+                length += cblock[b].length;
+            }
+            fprintf(f, "break=%.2f %.2f %.3f\n", get_frame_pts(s_start) + shift, get_frame_pts(s_end) + shift, length > 0 ? weighted / length : 0);
+        }
+        prev = end;
+    }
+    return(fclose(f) == 0);
 }
 
 // The commercial list the end-of-recording pass would give for the frames decoded so
@@ -4781,6 +4855,7 @@ void StartLiveMasterPass(void)
     pid_t	parent;
     int		status;
     char	tmpname[MAX_PATH + 32];
+    char	statustmp[MAX_PATH + 32];
 
     if (live_master_child > 0)
     {
@@ -4792,8 +4867,12 @@ void StartLiveMasterPass(void)
         live_master_child = 0;
     }
     snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+    snprintf(statustmp, sizeof(statustmp), "%s.master.tmp.status", outbasename);
     if (live_master_last_frame == 0)
+    {
         myremove(tmpname);	// left by a run that was stopped mid-pass
+        myremove(statustmp);
+    }
     live_master_last_frame = frame_count;
     parent = getpid();
     fflush(NULL);	// so an exit() inside the analysis cannot write the parent's buffered output twice
@@ -4806,6 +4885,7 @@ void StartLiveMasterPass(void)
     if (child == 0)
     {
         char	finalname[MAX_PATH + 32];
+        char	statusname[MAX_PATH + 32];
 
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent)
@@ -4813,8 +4893,12 @@ void StartLiveMasterPass(void)
         verbose = 0;
         output_training = 0;
         snprintf(finalname, sizeof(finalname), "%s.master.edl", outbasename);
-        if (WriteMasterEdl(tmpname) && getppid() == parent && rename(tmpname, finalname) == 0)
+        snprintf(statusname, sizeof(statusname), "%s.master.status", outbasename);
+        // The status is published first, so whoever reads a new .master.edl finds its status.
+        if (WriteMasterEdl(tmpname) && WriteAnalysisStatus(statustmp) && getppid() == parent
+            && rename(statustmp, statusname) == 0 && rename(tmpname, finalname) == 0)
             _exit(0);
+        myremove(statustmp);
         myremove(tmpname);
         _exit(1);
     }
@@ -4855,6 +4939,8 @@ void FinishLiveMasterPass(void)
             while (waitpid(live_master_child, NULL, 0) < 0 && errno == EINTR)
                 ;
             snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+            myremove(tmpname);
+            snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.status", outbasename);
             myremove(tmpname);
             live_master_child = 0;
             return;
@@ -8845,6 +8931,7 @@ void LoadIniFile()
         if ((tmp = FindNumber(data, "standoff_initial_wait=", (double) standoff_initial_wait)) > -1) standoff_initial_wait = (int) tmp;
 */
         if ((tmp = FindNumber(data, "live_tv_retries=", (double) live_tv_retries)) > -1) live_tv_retries = (int) tmp;
+        if ((tmp = FindNumber(data, "output_status=", (double) output_status)) > -1) output_status = (int) tmp;
         if ((tmp = FindNumber(data, "live_master_interval=", (double) live_master_interval)) > -1) live_master_interval = (int) tmp;
 #if !defined(__linux__)
         if (live_master_interval > 0)
@@ -12690,6 +12777,7 @@ void LoadLogoMaskData(void)
     if (logo_file)
     {
         Debug(1, "Using %s for logo data.\n", logofilename);
+        logo_from_file = true;
         len = fread(data, 1, 1999, logo_file);
         fclose(logo_file);
         data[len] = '\0';

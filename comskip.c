@@ -489,6 +489,7 @@ bool					output_incommercial = false;
 int						incommercial_frames = 1000;
 int						live_tv_retries = 6;
 // output_status: write <base>.status beside the result of the end-of-recording pass.
+// The periodic analyses of live_master_interval always write <base>.master.status.
 int						output_status = 0;
 // Whether the logo in use came from a logo file rather than this run's search.
 bool					logo_from_file = false;
@@ -4854,6 +4855,7 @@ void StartLiveMasterPass(void)
     pid_t	parent;
     int		status;
     char	tmpname[MAX_PATH + 32];
+    char	statustmp[MAX_PATH + 32];
 
     if (live_master_child > 0)
     {
@@ -4865,8 +4867,12 @@ void StartLiveMasterPass(void)
         live_master_child = 0;
     }
     snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+    snprintf(statustmp, sizeof(statustmp), "%s.master.tmp.status", outbasename);
     if (live_master_last_frame == 0)
+    {
         myremove(tmpname);	// left by a run that was stopped mid-pass
+        myremove(statustmp);
+    }
     live_master_last_frame = frame_count;
     parent = getpid();
     fflush(NULL);	// so an exit() inside the analysis cannot write the parent's buffered output twice
@@ -4879,6 +4885,7 @@ void StartLiveMasterPass(void)
     if (child == 0)
     {
         char	finalname[MAX_PATH + 32];
+        char	statusname[MAX_PATH + 32];
 
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != parent)
@@ -4886,8 +4893,12 @@ void StartLiveMasterPass(void)
         verbose = 0;
         output_training = 0;
         snprintf(finalname, sizeof(finalname), "%s.master.edl", outbasename);
-        if (WriteMasterEdl(tmpname) && getppid() == parent && rename(tmpname, finalname) == 0)
+        snprintf(statusname, sizeof(statusname), "%s.master.status", outbasename);
+        // The status is published first, so whoever reads a new .master.edl finds its status.
+        if (WriteMasterEdl(tmpname) && WriteAnalysisStatus(statustmp) && getppid() == parent
+            && rename(statustmp, statusname) == 0 && rename(tmpname, finalname) == 0)
             _exit(0);
+        myremove(statustmp);
         myremove(tmpname);
         _exit(1);
     }
@@ -4928,6 +4939,8 @@ void FinishLiveMasterPass(void)
             while (waitpid(live_master_child, NULL, 0) < 0 && errno == EINTR)
                 ;
             snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.edl", outbasename);
+            myremove(tmpname);
+            snprintf(tmpname, sizeof(tmpname), "%s.master.tmp.status", outbasename);
             myremove(tmpname);
             live_master_child = 0;
             return;

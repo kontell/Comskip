@@ -503,6 +503,11 @@ pid_t					live_master_child = 0;
 // takes seconds; one still running after this long is stuck, and is stopped.
 #define LIVE_MASTER_WAIT_SECONDS 300
 #endif
+// In live_tv mode, wait at the end of the file for more data instead of closing,
+// reopening and seeking back (0 = off). The seek after a reopen is a guess at a
+// byte position; on a variable-bitrate transport stream it lands late often
+// enough to lose minutes of frames an hour. See file_open() in mpeg2dec.c.
+int						live_tv_follow = 0;
 int						dvrms_live_tv_retries = 300;
 int						standoff = 0;
 int						dvrmsstandoff = 120000;
@@ -8947,6 +8952,7 @@ void LoadIniFile()
             live_master_interval = 0;
         }
 #endif
+        if ((tmp = FindNumber(data, "live_tv_follow=", (double) live_tv_follow)) > -1) live_tv_follow = (int) tmp;
 //        if ((tmp = FindNumber(data, "dvrms_live_tv_retries=", (double) dvrms_live_tv_retries)) > -1) dvrms_live_tv_retries = (int) tmp;
 //        if ((tmp = FindNumber(data, "standoff=", (double) standoff)) > -1) standoff = (int) tmp;
 //        if ((tmp = FindNumber(data, "dvrmsstandoff=", (double) dvrmsstandoff)) > -1) dvrmsstandoff = (int) tmp;
